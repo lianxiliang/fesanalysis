@@ -1,11 +1,11 @@
-"""Local hydrogen-bond paths: direct and exactly one water bridge.
+"""Directed hydrogen-bond paths: direct and exactly one water bridge.
 
-The CV equations and 3.5 A / 30 degree geometry follow the supplied paper.
-Hydrogen ownership and competing-path selection are explicit conventions here;
-exact parity with the unavailable ECToolkits implementation is not asserted.
+Nearest-oxygen ownership, consistently directed relays, and minimum-|delta|
+selection follow the supplied ECToolkits PT analysis. Repeated sites are excluded.
 """
 from dataclasses import dataclass, replace
 import json
+import warnings
 import numpy as np
 from numba import njit
 from MDAnalysis.lib.distances import distance_array, minimize_vectors, calc_bonds
@@ -14,6 +14,7 @@ from tqdm import tqdm
 # Columns in a candidate row; every atom index is zero-based.
 PATH_COLUMNS = ("mechanism", "delta", "distance", "acceptor", "bridge", "h1", "h2",
                 "delta1", "delta2", "d1", "d2", "angle_score")
+_PATH_DEFINITION = "directed nearest-owner chains"
 
 
 @njit(cache=True)
@@ -66,7 +67,7 @@ def _edges(positions, box, hydrogens, owner, left, right, cutoff, cos_angle):
         if min(l, r) < 1e-12:
             continue
         cosine = np.dot(oo, lh)/(d*l) if owner[j] == left else -np.dot(oo, rh)/(d*r)
-        if cosine > cos_angle:
+        if cosine >= cos_angle:
             result.append((h, l-r, d, 1.-cosine))
     return result
 
@@ -75,6 +76,8 @@ def _edges(positions, box, hydrogens, owner, left, right, cutoff, cos_angle):
 def _orthogonal_paths(positions, box, oxygens, hydrogens, donor, acceptors,
                       waters, cutoff, cos_angle):
     owner, distances = _owners(positions, box, oxygens, hydrogens)
+    owner_by_atom = np.full(len(positions), -1, dtype=np.int64)
+    owner_by_atom[hydrogens] = owner
     rows = []
     for a in acceptors:
         for h, delta, d, quality in _edges(positions, box, hydrogens, owner,
@@ -88,7 +91,9 @@ def _orthogonal_paths(positions, box, oxygens, hydrogens, donor, acceptors,
             second = _edges(positions, box, hydrogens, owner, w, a, cutoff, cos_angle)
             for h1, q1, d1, e1 in first:
                 for h2, q2, d2, e2 in second:
-                    if h1 != h2:
+                    forward = owner_by_atom[h1] == donor and owner_by_atom[h2] == w
+                    reverse = owner_by_atom[h1] == w and owner_by_atom[h2] == a
+                    if h1 != h2 and (forward or reverse):
                         rows.append((1.,(q1+q2)/2.,(d1+d2)/2.,float(a),float(w),
                                      float(h1),float(h2),q1,q2,d1,d2,e1+e2))
     return rows, distances
@@ -98,6 +103,8 @@ def _general_paths(positions, box, s, cutoff, cos_angle):
     """Triclinic fallback with MDAnalysis' tested minimum-image routines."""
     distances = distance_array(positions[s.oxygens], positions[s.hydrogens], box)
     owners = s.oxygens[np.argmin(distances, axis=0)]
+    owner_by_atom = np.full(len(positions), -1, dtype=int)
+    owner_by_atom[s.hydrogens] = owners
     def edge(left, right):
         oo = minimize_vectors(np.array([positions[right]-positions[left]]), box)[0]
         d = np.linalg.norm(oo)
@@ -112,7 +119,7 @@ def _general_paths(positions, box, s, cutoff, cos_angle):
         owner_left = owners[(owners == left) | (owners == right)] == left
         cosine = np.where(owner_left, (lh@oo)/(d*np.maximum(dl,1e-30)),
                           -(rh@oo)/(d*np.maximum(dr,1e-30)))
-        use = (cosine > cos_angle) & (np.minimum(dl,dr) > 1e-12)
+        use = (cosine >= cos_angle) & (np.minimum(dl,dr) > 1e-12)
         return [(int(hh),float(q),d,float(1-c)) for hh,q,c in zip(h[use],(dl-dr)[use],cosine[use])]
     rows = []
     for a in s.acceptors:
@@ -125,7 +132,9 @@ def _general_paths(positions, box, s, cutoff, cos_angle):
         for a in s.acceptors:
             for h1,q1,d1,e1 in first:
                 for h2,q2,d2,e2 in edge(w,a):
-                    if h1 != h2:
+                    forward = owner_by_atom[h1] == s.donor and owner_by_atom[h2] == w
+                    reverse = owner_by_atom[h1] == w and owner_by_atom[h2] == a
+                    if h1 != h2 and (forward or reverse):
                         rows.append((1,(q1+q2)/2,(d1+d2)/2,a,w,h1,h2,q1,q2,d1,d2,e1+e2))
     return rows, distances
 
@@ -136,6 +145,8 @@ def frame_paths(positions, box, selection, *, oo_cutoff=3.5, angle_cutoff=30., b
     The angle is at the nearest/covalently associated O: angle(O_other,O_owner,H).
     This is NOT the common O-H-O angle with a 150-degree threshold.
     Nearest-oxygen assignment also allows proton-shared configurations.
+    Indirect links must form D -> W -> A or A -> W -> D; mixed directions
+    (W donating both hydrogens or accepting both H bonds) are not relay paths.
     backend='reference' uses MDAnalysis even for orthorhombic cells.
     """
     if backend not in ("auto", "reference"):
@@ -153,16 +164,14 @@ def frame_paths(positions, box, selection, *, oo_cutoff=3.5, angle_cutoff=30., b
 
 
 def choose_path(candidates):
-    """Shortest total O-O connection, then most linear angles, then atom IDs.
+    """Minimum absolute delta, following ECToolkits' most-reactive-path rule.
 
-    This is a reproducible geometric convention, not a kinetic commitment test.
-    All paths can be retained to investigate sensitivity to this convention.
+    Ties retain candidate order, as in the supplied toolkit. This geometric
+    convention is not a kinetic commitment test.
     """
     if not len(candidates):
         return np.full(len(PATH_COLUMNS),np.nan)
-    order = np.lexsort((candidates[:,6],candidates[:,5],candidates[:,4],candidates[:,3],
-                        candidates[:,11],candidates[:,2]))
-    return candidates[order[0]]
+    return candidates[np.argmin(np.abs(candidates[:,1]))]
 
 
 def _select(candidates, selector):
@@ -177,7 +186,7 @@ def _select(candidates, selector):
 
 def _selector_name(selector):
     if selector is choose_path:
-        return "shortest O-O path; angle; IDs"
+        return "minimum |delta|; candidate-order ties"
     return getattr(selector, "__qualname__", type(selector).__name__)
 
 
@@ -211,9 +220,13 @@ class PTResult:
         takes a nonempty (n_paths, 12) array and returns one candidate row. See
         PATH_COLUMNS for named column positions. Callables are not serialized:
         keep the function definition in your notebook for reproducibility.
+        This changes the selector only. Use to_directed() to migrate pre-0.1.3
+        caches, whose indirect candidate tables also contain mixed directions.
         """
         if self.paths is None:
             raise ValueError("Candidate paths were not saved; use keep_paths=True.")
+        if self.metadata.get("path_definition") != _PATH_DEFINITION:
+            raise ValueError("Migrate this cache with pt.to_directed() before reselecting paths.")
         direct = np.full_like(self.direct, np.nan)
         indirect = np.full_like(self.indirect, np.nan)
         # Cached candidate rows are grouped by frame by analyze/concatenate.
@@ -226,6 +239,42 @@ class PTResult:
                     target[ids[start]] = _select(candidates[candidates[:, 0] == code], path_selector)
         metadata = dict(self.metadata, selector=_selector_name(path_selector))
         return replace(self, direct=direct, indirect=indirect, metadata=metadata)
+
+    def to_directed(self, path_selector=choose_path):
+        """Migrate an all-candidate cache to directed relays without trajectory I/O.
+
+        Returns a new result with filtered candidates, recomputed n_paths, and
+        fresh selections. Groups, cutoffs, frame clocks and CNs are unchanged.
+        Requires keep_paths=True in the original analysis. Changing groups or
+        geometric cutoffs requires new geometry, not cache migration.
+        """
+        if self.paths is None:
+            raise ValueError("Candidate paths were not saved; rerun analyze with keep_paths=True.")
+        paths = self.paths.copy()
+        columns = {name: paths[:,i+1] for i,name in enumerate(PATH_COLUMNS)}
+        indirect = columns["mechanism"] == 1
+        donor = int(self.metadata["donor"])
+        acceptor = columns["acceptor"][indirect].astype(int)
+        bridge = columns["bridge"][indirect].astype(int)
+        delta1 = columns["delta1"][indirect]
+        delta2 = columns["delta2"][indirect]
+        # An accepted edge's H belongs to one of its endpoints. Signs recover
+        # ownership; exact ties use the lowest oxygen ID, as _owners does.
+        owner1 = np.where(delta1 < 0, donor,
+                          np.where(delta1 > 0, bridge, np.minimum(donor, bridge)))
+        owner2 = np.where(delta2 < 0, bridge,
+                          np.where(delta2 > 0, acceptor, np.minimum(bridge, acceptor)))
+        forward = (owner1 == donor) & (owner2 == bridge)
+        reverse = (owner1 == bridge) & (owner2 == acceptor)
+        keep = np.ones(len(paths), dtype=bool)
+        keep[indirect] = forward | reverse
+        paths = paths[keep]
+        counts = np.zeros_like(self.n_paths)
+        if len(paths):
+            np.add.at(counts,(paths[:,0].astype(int),paths[:,1].astype(int)),1)
+        metadata = dict(self.metadata, path_definition=_PATH_DEFINITION, version="0.1.3")
+        result = replace(self, paths=paths, n_paths=counts, metadata=metadata)
+        return result.reselect(path_selector)
 
     def save(self, path):
         data = {k:v for k,v in vars(self).items() if k not in ("metadata","paths")}
@@ -262,6 +311,11 @@ class PTResult:
         with np.load(path,allow_pickle=False) as f:
             data = {k:f[k] for k in f.files}
         data["metadata"] = json.loads(str(data["metadata"]))
+        if data["metadata"].get("path_definition") != _PATH_DEFINITION:
+            warnings.warn("This PT cache predates the directed-relay definition. "
+                          "Use pt.to_directed() if all candidates were saved, "
+                          "or recompute analyze() before comparing with ECToolkits.",
+                          UserWarning,stacklevel=2)
         return cls(**data)
 
 
@@ -274,6 +328,8 @@ def analyze(frames, selection, *, cv_acceptor=None, oo_cutoff=3.5,
     CN uses r0=1.3 A, NN=12, MM=24, D0=0, no finite-distance stretching.
     Only compact observables are retained, never all atomic coordinates.
     path_selector receives nonempty candidate rows and returns one row.
+    Defaults match the colleague's directed-chain/minimum-|delta| convention
+    for distinct oxygen/hydrogen sites. Atom groups must still match explicitly.
     """
     s = selection
     o_lookup = {o:i for i,o in enumerate(s.oxygens)}
@@ -297,7 +353,8 @@ def analyze(frames, selection, *, cv_acceptor=None, oo_cutoff=3.5,
     cn = np.asarray(cn)
     metadata = dict(oo_cutoff=oo_cutoff,angle_cutoff=angle_cutoff,index_base=0,
                     donor=int(s.donor),cv_acceptor=None if cv_acceptor is None else int(cv_acceptor),
-                    selector=_selector_name(path_selector),version="0.1.1",
+                    selector=_selector_name(path_selector),version="0.1.3",
+                    path_definition=_PATH_DEFINITION,
                     ownership="nearest oxygen, all O",channels_overlap=True,
                     waters=s.waters.tolist(),hydrogens=s.hydrogens.tolist(),
                     oxygens=s.oxygens.tolist())

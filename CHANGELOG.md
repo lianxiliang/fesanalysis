@@ -1,3 +1,16 @@
+ # v0.1.3
+ 
+ - Corrected indirect candidates to require a consistently directed nearest-owner
+   chain in either direction; mixed-direction cancellation motifs are excluded.
+ - Default path selection now minimizes absolute delta, as in the supplied
+   ECToolkits implementation. Both geometry backends use the same rule.
+ - Preserved `analyze`, custom selectors, chunking, PTResult fields and the FES
+   interface. No legacy geometry mode or ECToolkits runtime dependency was added.
+ - Added `PTResult.to_directed()` for old all-candidate caches. It updates the
+   candidate table, counts and selections together; loading old caches warns.
+ - Added saved upstream reference cases and regression tests for mixed directions,
+   cache migration and selected atom identities. Updated tutorials and methods.
+
 # v0.1.2
 
 - Added optional `compute_fes(..., method="separable")`: exact diagonal 2D Gaussian KDE using chunked matrix products, including second moments for local ESS and log-space underflow fallback. 1D falls back to the existing exact reference.

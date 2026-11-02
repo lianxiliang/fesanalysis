@@ -8,6 +8,6 @@ from .reweight import (opes_logweights, normalized_weights, weight_diagnostics,
 from .fes import FES, compute_fes, read_fes, average_fes
 from .mep import String2D, minimax_path
 from .coordination import coordination, protonated_site
-__version__ = '0.1.2'
+__version__ = '0.1.3'
 from .geometry import analyze_chunks
 from .io import write_colvar
